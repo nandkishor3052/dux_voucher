@@ -68,7 +68,10 @@ dux_voucher/                              repo root (pyproject, README, CLAUDE.m
         ├── api/
         │   ├── utils.py                       shared helpers
         │   ├── payment_voucher_api.py
-        │   ├── ex_student_api.py
+        │   ├── ex_student_api.py              CSV import, opening helpers, adjustment
+        │   │                                  CSV import + matching
+        │   ├── ex_student_recon.py            Ex-Students Receivable vs the students'
+        │   │                                  ledgers; nightly gap alert
         │   ├── ic_transfer_api.py
         │   ├── reports_api.py                 ledger / daybook / cashbook / party TB /
         │   │                                  student ledger data + T-account helper
@@ -78,12 +81,15 @@ dux_voucher/                              repo root (pyproject, README, CLAUDE.m
         │   │                                  book_income, paid/remaining helpers
         │   ├── trial_balance.py               whitelisted API behind the TB page;
         │   │                                  every endpoint calls require_access()
-        │   └── tb_aggregate.py                monthly pre-aggregation + nightly job
+        │   ├── tb_aggregate.py                monthly pre-aggregation + nightly job
+        │   └── student_ledger.py              students as GL parties: balances,
+        │                                      JE/PE guards, one-time migrate()
         ├── doctype/
         │   ├── payment_voucher/  + child rows + backend ref
         │   ├── receipt_voucher/  + child rows + backend ref
         │   ├── ex_student/       + opening_row / opening_batch / receipt /
-        │   │                       refund / writeoff / ledger_entry
+        │   │                       refund / writeoff / ledger_entry /
+        │   │                       opening_adjustment (+ _row)
         │   ├── inter_company_transfer/
         │   ├── ic_company_account_mapping/
         │   ├── inter_company_transfer_settings/
@@ -99,6 +105,9 @@ dux_voucher/                              repo root (pyproject, README, CLAUDE.m
         │   ├── student_fee_refund/            submittable; SRF-.YYYY.- (+ income_* fields)
         │   ├── student_fee_refund_head/       child rows on refund
         │   ├── student_fee_settings/          Single; retained-income account override
+        │   ├── student_journal_voucher/       non-cash student entries (transfer to
+        │   │                                  institute, fee, fine, concession …) + head rows
+        │   ├── student_transfer_account/      settings row: ledger credited per institute
         │   └── dux_tb_period_balance/         pre-aggregated TB, one row per
         │                                      (period, company, account, party)
         ├── page/
@@ -112,6 +121,7 @@ dux_voucher/                              repo root (pyproject, README, CLAUDE.m
         │   └── dux_trial_balance/             Trial Balance — the primary UI
         ├── report/
         │   ├── ex_student_outstanding/
+        │   ├── ex_student_reconciliation/     GL vs students per company, gap items
         │   ├── ict_pending_confirmation/
         │   ├── admission_fee_register/        flat list + KPI summary
         │   ├── student_fee_refund_income/     retained fee → income; KPI cards +
@@ -125,8 +135,12 @@ dux_voucher/                              repo root (pyproject, README, CLAUDE.m
         │   ├── test_backdating.py             27 tests
         │   ├── test_student_masters.py        19 tests (Course/Fee Head/Student)
         │   ├── test_student_fee_receipt.py    13 tests (validate + FY helper)
-        │   └── test_student_fee_refund_income.py   7 tests (income-account
-        │                                      resolver guards + balance helper)
+        │   ├── test_student_fee_refund_income.py   7 tests (income-account
+        │   │                                  resolver guards + balance helper)
+        │   ├── test_ledger_particulars.py     19 tests (purchase heads, invoice
+        │   │                                  make-up / drill-down tie, labels)
+        │   └── test_ex_student_adjustment.py  17 tests (adjustment Dr/Cr, CSV cells
+        │                                      and matching, reconciliation items)
         └── utils.py                           cancel cascade for PE/JE + income JE
 ```
 
@@ -165,11 +179,64 @@ ledger). Submittable doctypes:
   Receivable, Cr Bank/Cash); mirror of Receipt with reversed legs,
   orange-accented print format, soft-warn on Dr balance and overpay
 - **Ex Student Writeoff** — partial / full writeoff → posts JE
+- **Ex Student Opening Adjustment** — corrects some students' openings
+  without cancelling their batch (a batch posts ONE netted JE for every
+  student in it, so cancelling it to fix one figure reversed everyone).
+  The user types the CORRECT opening; per student the voucher posts the
+  difference as a ledger row (Dr raises what is owed, Cr lowers it) and
+  one Opening Entry JE (`is_opening = Yes`, Ex-Students Receivable vs
+  Temporary Opening) for the net — a move between two students nets nil
+  and posts no JE. The difference is recomputed on save and re-checked on
+  submit under a `FOR UPDATE` lock on the students, read with locking reads
+  so a waiting submit sees what the other committed ("opening changed since
+  this was saved"). Refused: a blank Correct Opening (never read as nil —
+  the form prefills the current figure on its own side), a posting date
+  before the student's first opening row, a student with rows in another
+  company, a result that would turn a write-off into a Cr advance, and
+  cancelling a correction while a LATER one touches the same students
+  (corrections stack, like the batch guard). CSV import of correct
+  openings matches by Ex Student id, then Student ID, then name — only a
+  single enabled student of the company, never creating one — and keeps
+  the sheet on the voucher. Accounts User drafts; Accounts Manager /
+  System Manager submit and cancel. **Every Ex Student voucher** (batch,
+  adjustment, receipt, refund, write-off) refuses a cancel that arrives
+  through its journal entry from someone without cancel on the voucher
+  (`ex_student_ledger_entry.require_cancel_right`): the cascade runs with
+  `ignore_permissions`, and an Accounts User could otherwise reverse a
+  whole batch by cancelling its JE.
+  "Correct Opening" on the Ex Student form and "Correct Openings" on a
+  submitted batch start one. Batches and corrections are back-dated, so
+  each queues `tb_aggregate.refresh_month` for its company-month — the
+  nightly aggregate only rebuilds the last two months.
 - **Ex Student Ledger Entry** — denormalised running-balance rows for
-  the Outstanding report
+  the Outstanding report. **Read-only**: no role may write, create or
+  delete, and the controller refuses an edit, a delete, or an insert not
+  made by the voucher posting it right now (`posting_ledger_rows`, a
+  request-local `frappe.flags` marker no client can set) — even for
+  Administrator. A row edited by hand moved a student without moving the
+  GL (it happened on production). Vouchers flag their rows cancelled with
+  SQL from `on_cancel`, which the lock does not touch, and a deleted
+  (cancelled) voucher takes its cancelled rows with it in `on_trash`.
 
-`Ex Student Outstanding` (Script Report) shows current Dr balance per
-student.
+**"Opening" = live Opening Batch + Opening Adjustment rows**
+(`ex_student_api.OPENING_VOUCHER_TYPES`). `Ex Student.opening_balance` is
+labelled *Current Balance*: it has always been the net of every live row,
+receipts included. An Opening Batch cannot be cancelled while a live
+adjustment touches its students (the adjustment's difference would stand
+alone as the opening). Amending a cancelled Batch, Receipt, Writeoff or
+Adjustment works: each clears the inherited `backend_je` in `insert()`.
+
+`Ex Student Outstanding` (Script Report) shows each student's opening
+(netted onto one side), Received, Refunded, Written Off and Outstanding,
+and warns when the GL disagrees. **`Ex Student Reconciliation`** compares
+Ex-Students Receivable with the students' rows per company and lists the
+entries behind any gap: postings on the account from outside the module
+(manual JVs, migration opening entries) and vouchers whose JE and rows
+disagree; the items always add up to the gap. `ex_student_recon.daily_check`
+(nightly) sends Accounts Managers an in-app alert — never email — when the
+gaps change, remembering the last state in DefaultValue parent
+`__dux_ex_student_recon`. Report, banner and alert show only the companies
+a user's Company User Permissions allow (`ex_student_recon.permitted_companies`).
 
 ### 3. Inter-Company Transfer
 
@@ -244,6 +311,31 @@ retroactive for existing entries.
   against/account text when there is none. Ledger Statement and Cash &
   Bank Book inherit it; Party Ledger, Day Book and Party TB are
   unchanged.
+- **Purchases read as what was bought and who it came from** — the
+  two-step purchase parks goods on "Stock / Asset Received But Not
+  Billed" between GRN and invoice, and a statement naming that clearing
+  account told the reader nothing. Two rules, both in
+  `get_ledger_statement`:
+  - *Party Ledger, Purchase Invoice bill row* → the **head** it bought,
+    without the company suffix ("Computer & Accessories", "X & 2 more").
+    Per line: the invoice line's own account unless it is a clearing
+    account, else the GRN line's, else asset category → item default →
+    item group default. The company default expense account ("Cost of
+    Goods Sold", stamped on a GRN line when the item had no head) yields
+    to a real item head. The drill-down splits each clearing line over
+    the heads behind *that* clearing account and adds GST / TDS /
+    round-off as posted, so it ties to the bill. The invoice's own
+    settlement legs (`is_paid` bank, write-off) are taken out **by
+    amount**, not by account type — banks can be overdrafts. For goods
+    received on a GRN the head is what they were bought *for*: the
+    invoice posted to the clearing account, and a stock item's head is
+    only charged on issue. Payment / write-off rows of the same invoice
+    are unchanged.
+  - *Any account ledger, Purchase Receipt row* → the GRN's **supplier**,
+    and the items received ("Interactive Flat Panel × 15") replace
+    ERPNext's "Accounting Entry for Stock/Asset" narration — a narration
+    someone typed is kept. Landed Cost Voucher charge lines (freight …)
+    posted under the GRN keep their old text: another vendor's charge.
 - **RGI house convention (inverted To/By)** — applies to the party
   ledger and to Bank/Cash accounts (Cash & Bank Book): Dr → "By",
   Cr → "To". Plain non-bank account views keep the textbook rule.
@@ -289,15 +381,15 @@ on `frappe.query_reports["Trial Balance"]` to wrap the report's
 
 A System-Manager-only Single doctype `Dux Backdating Settings`
 controls whether back-dated and forward-dated postings are accepted on
-ten controlled doctypes. Each rule has independent `allow_*` flags
+eleven controlled doctypes. Each rule has independent `allow_*` flags
 plus day caps; **`max_days_* = 0` is treated as unlimited**, mirroring
 the natural "checked = open, integer = limit" semantics. A global
 bypass-roles list short-circuits the check for users holding any of
 those roles.
 
-The ten controlled doctypes:
+The eleven controlled doctypes:
 
-- Payment Voucher · Receipt Voucher · Ex Student Receipt · Ex Student Refund · Student Fee Receipt · Student Fee Refund · Journal Entry
+- Payment Voucher · Receipt Voucher · Ex Student Receipt · Ex Student Refund · Student Fee Receipt · Student Fee Refund · Student Journal Voucher · Journal Entry
 - Purchase Order (uses `transaction_date`, configured per-rule via the
   optional `date_field` override)
 - Purchase Receipt · Purchase Invoice
@@ -310,7 +402,7 @@ wired in `hooks.py`. Sub-millisecond no-op when the master switch is
 off, so the cost on every controlled-doctype save is negligible
 unless the policy is actively enforced.
 
-**Adding an 11th needs THREE edits, not one:**
+**Adding a 12th needs THREE edits, not one:**
 
 1. `SUPPORTED_DOCTYPES` in `doctype/dux_backdating_settings/dux_backdating_settings.py`
 2. the `target_doctype` **Select options string** in
@@ -490,6 +582,106 @@ Report and Page records only hides it from the menu, so every whitelisted
 endpoint calls `require_access()` and `tb_aggregate.rebuild` calls
 `require_manager()`. User-Permission company scoping applies on top.
 
+### 10. Students as ledger parties + Student Journal Voucher
+
+`Student` (the app's own doctype) is an ERPNext **Party Type** (patch
+`v1_6`, account_type Receivable). The per-company
+`Admission/Registration Fee (Provisional) - {abbr}` account is the
+**student ledger**: receipts, refunds, income bookings and Student
+Journal Vouchers all post `party_type='Student'` on it, and a student's
+balance is the GL sum by party (Cr = held for the student, Dr = owed).
+
+- **The account keeps its blank `account_type`.** ERPNext only *requires*
+  a party on Receivable/Payable accounts and only *forbids* one on
+  accounts typed Bank/Cash/Income/… (`party.validate_account_party_type`),
+  so a blank-typed liability takes a party without making it mandatory.
+  Do **not** retype it — every party-less line (RV head-wise PhD receipts,
+  manual JVs) would start failing. Upstream ERPNext has discussed closing
+  this allowance; re-test a student JE on every ERPNext upgrade.
+- **History is backfilled once**, by hand, not by a patch:
+  `student_ledger.migrate(dry_run=1)` → read the report → `dry_run=0`.
+  It only writes the party columns of existing lines (GL Entry + Journal
+  Entry Account), proves every student's ledger balance equals the old
+  document formula, and sets `Student Fee Settings.student_ledger_migrated`.
+  Until that flag is set balances come from documents and the Student
+  Journal Voucher refuses to post. `revert_migration()` undoes it until the
+  first voucher is submitted.
+- **Student Journal Voucher** — one voucher per student. Purposes:
+  Transfer to Institute (posts *both* companies' JEs in one submit:
+  Dr student / Cr Branch & Division here; Dr Branch & Division / Cr the
+  ledger chosen at the institute there — never an income ledger),
+  Fee Charged, Fine / Penalty, Concession (credits the student), Transfer
+  to Another Student, Other Debit / Credit. A transfer can only move money
+  actually held. Both JEs carry `custom_source_voucher`, so cancelling
+  either — including the institute's — cancels the voucher and the other.
+  Bulk Create (list view) makes one *draft* per student; submit from the
+  list (Frappe backgrounds large bulk submits).
+- **Branch & Division accounts** come from Inter-Company Transfer
+  Settings (`inter_company_transfer.get_branch_account`) — same resolver
+  ICT uses, so transfers net against the cash already moved by ICT.
+- **Guards**: a Student on any Journal Entry must belong to the JE's
+  company and sit on its student ledger (`validate_journal_entry` hook);
+  once migrated, **every** line on the student ledger must name a student
+  (head-wise PV/RV and manual JVs onto it are refused — they would move the
+  account without moving any student); Payment Entry never takes a Student
+  or the student ledger; a student's company is locked once anything is
+  posted.
+- **Cancel cascade is all-or-nothing** (`utils._cancel_parent_voucher`):
+  if the parent voucher cannot be cancelled with the entry (e.g. the other
+  company's period is closed), the whole cancel is refused and rolled back
+  instead of logging and leaving a half-cancelled voucher.
+- **Other side ledgers**: Receivable/Payable refused (need their own
+  party); Bank/Cash refused only when they are *Assets* — the RGI chart
+  types many income heads "Cash" (Student ID Card Fine …) and those must
+  stay usable.
+
+### 11. Set Project on a Purchase Order (late project tagging)
+
+A PO is often raised, received and billed before anyone notices it never
+named its project. ERPNext offers no way back: PO and GRN lock `project`
+on submit, and on invoices and payments, where the field may be edited,
+the save triggers a repost that `Repost Accounting Ledger Settings` must
+whitelist (empty on both sites, so the save is refused). The Capital
+Projects dashboard reads Committed from PO lines and Invoiced / Paid from
+`GL Entry.project`, so a late tag has to reach the ledger.
+
+`api/project_tagging.py` (`preview` / `apply` / `read_sheet`), driven from a
+**Set Project** button on a submitted PO, a **Set Project** list action on
+ticked POs, and **Set Project from Excel** in the PO list menu (the site
+teams' sheet layout — PO Number / Vendor / Amount / Project Name, found by
+header). One script, `public/js/purchase_order_project.js`, serves both the
+form and the list.
+
+- **Each PO line moves as one CHAIN with what was made from it**: PO line →
+  GRN line (`purchase_order_item`) → invoice line (`po_detail` /
+  `pr_detail`). ERPNext re-checks on every later document that a GRN /
+  invoice line's project equals the line it came from, so a half-moved chain
+  makes the next invoice or return unsaveable. Any link on a different
+  project (unless *Replace* is ticked), in a frozen / closed period, or not
+  readable holds the whole chain back, reported with the reason.
+- **"On a project" means the effective project** — the line's own, else its
+  header's — which is what the dashboard (`COALESCE`) and the posted ledger
+  already treat it as. A blank line under a header on another project is
+  NOT free to take.
+- **Ledger, per document.** A GRN's GL rows carry its *header* project only
+  (`add_gl_entry` never passes the line's); its stock rows point at their
+  line and are tagged per line. An invoice wholly on one project gets every
+  row tagged; a mixed one is re-derived in memory with `get_gl_entries` +
+  `process_gl_map(merge_entries=False)` (how ERPNext posts an invoice) and
+  paired row-for-row, since invoice / GRN ledger rows carry no
+  `voucher_detail_no` (0 of 960 / 791 on production). Unpaired → left and
+  reported; the preview already says so. Payments whose *every* reference
+  belongs to the project, and journal rows whose own GL row can be
+  identified, follow.
+- **A blank line on a touched document inherits its own PO line's project.**
+  Production GRNs receive two POs at once; without this, one tagged earlier
+  left them "mixed" for no reason. **Only the project column ever changes.**
+  Each changed document gets a timeline comment naming the POs that reached it.
+- Roles: System Manager / Accounts Manager — it rewrites ledger rows.
+  `read_sheet` only reads (and then deletes) an unattached file the caller
+  uploaded in the last hour — anything looser lets a caller delete another
+  file by URL. Sheet values are untrusted: the dialog escapes everything.
+
 ---
 
 
@@ -533,6 +725,19 @@ endpoint calls `require_access()` and `tb_aggregate.rebuild` calls
 
 ## Recently Completed
 
+- [x] **Ex Student opening corrections** — Opening Adjustment voucher
+      (posts only the per-student difference; CSV of correct openings),
+      read-only student ledger rows, Amend fixed on Batch / Receipt /
+      Writeoff, batch cancel refused under a live correction, and the Ex
+      Student Reconciliation report with a nightly in-app gap alert.
+      Production had 23 of 59 batches cancelled and re-entered to fix
+      single figures, and five companies' GL out of step with the students
+- [x] **Purchases in ledger Particulars** — supplier invoices read as the
+      head bought (with a drill-down that ties to the bill), GRNs as
+      their supplier with the items as narration, instead of "Stock /
+      Asset Received But Not Billed". Display-time only, retroactive.
+      Checked read-only against production: 57 ledgers, 12,495 rows,
+      money identical, only PI/PR rows change, every drill-down ties
 - [x] **Dux Trial Balance** — one engine, four groupings, replacing
       ERPNext's two disconnected trial balances. Free date range,
       native trust roll-up, monthly aggregate for wide multi-company
@@ -623,6 +828,24 @@ pkill -HUP -f "gunicorn.*frappe"
 
 Browser hard-refresh (Ctrl+Shift+R) when a JS bundle hash changes.
 
+**One-time, after the deploy that introduced students as ledger parties**
+(§10) — attach students to historic lines, dry run first:
+
+```bash
+bench --site <site> execute dux_voucher.dux_voucher.api.student_ledger.migrate --kwargs "{'dry_run': 1}"
+bench --site <site> execute dux_voucher.dux_voucher.api.student_ledger.migrate --kwargs "{'dry_run': 0}"
+```
+
+Read the dry-run report before the real run: `off_account` lists receipts
+that credited a different ledger, `mismatches` should contain only those
+students, `student_moved_company` lists lines left alone because the
+student now belongs elsewhere, and `unattributed` is what stays on the
+account with no student (manual JVs). The real run refuses while
+`off_account` is non-empty — re-run with `'accept_off_account': 1` and
+immediately post one *Other Credit to Student* voucher per receipt
+(Dr the ledger it hit / Cr the student). It also rebuilds the Dux TB
+monthly aggregate for the companies it touched.
+
 Frappe **Pages** (`page/*.js`) load from disk per request — no build and
 no migrate needed, a hard refresh is enough.
 
@@ -708,5 +931,8 @@ Notable cross-cutting files when you need to find something fast:
 | TB Excel export | `reports_export.py` → `export_trial_balance_xlsx` |
 | Voucher controllers | `dux_voucher/dux_voucher/doctype/{payment,receipt}_voucher/` |
 | Ex-student lifecycle | `dux_voucher/dux_voucher/doctype/ex_student*/` |
+| Ex-student opening corrections + CSV matching | `doctype/ex_student_opening_adjustment/`, `api/ex_student_api.py` |
+| Ex-student GL reconciliation + nightly alert | `api/ex_student_recon.py`, `report/ex_student_reconciliation/` |
+| Set Project on a PO and everything made from it | `dux_voucher/dux_voucher/api/project_tagging.py` + `public/js/purchase_order_project.js` |
 
 For exact source, browse on GitHub or `git ls-files` on the server.

@@ -31,7 +31,7 @@ Design notes that are load-bearing
 
 import frappe
 from frappe import _
-from frappe.utils import flt, getdate
+from frappe.utils import flt, formatdate, getdate
 
 VIEW_ACCOUNT = "By Account"
 VIEW_PARTY = "By Party"
@@ -48,10 +48,22 @@ PARTY_NAME_FIELD = {
     "Customer": "customer_name",
     "Supplier": "supplier_name",
     "Employee": "employee_name",
+    "Student": "student_name",
 }
 
 # Account types that have a sub-ledger worth reconciling against.
 CONTROL_ACCOUNT_TYPES = ("Receivable", "Payable")
+
+# The student ledger keeps a blank account_type (so ERPNext never demands a
+# party on it) but carries one Student per line — it opens into its students
+# like any other control account. Matched by account name, which is how the
+# app resolves it per company (api/student_fee.py).
+STUDENT_CONTROL_ACCOUNT_NAME = "Admission/Registration Fee (Provisional)"
+
+
+def _is_control(account_type, account_name):
+    return (account_type in CONTROL_ACCOUNT_TYPES
+            or account_name == STUDENT_CONTROL_ACCOUNT_NAME)
 
 # Party type expected on a company's DEFAULT receivable / payable account.
 # Deliberately narrow: it is applied only to those two accounts, never to
@@ -141,27 +153,38 @@ def _build_comparison(filters, companies):
         if not filters.get("compare_from") or not filters.get("compare_to"):
             frappe.throw(_("Comparison From and To dates are required for a "
                            "period comparison."))
+        # Labelled in the site's date format, like every other date on screen.
         series = [
-            (_("{0} to {1}").format(filters.from_date, filters.to_date),
+            (_("{0} to {1}").format(formatdate(filters.from_date), formatdate(filters.to_date)),
              companies, filters.from_date, filters.to_date),
-            (_("{0} to {1}").format(filters.compare_from, filters.compare_to),
+            (_("{0} to {1}").format(formatdate(filters.compare_from), formatdate(filters.compare_to)),
              companies, getdate(filters.compare_from), getdate(filters.compare_to)),
         ]
     else:
         frappe.throw(_("Unknown comparison mode: {0}").format(mode))
 
     builder = _build_by_account if view == VIEW_ACCOUNT else _build_by_party
+    if mode == "Company":
+        return _compare_companies(filters, companies, series, view, builder)
+
     merged = {}
     order = []
-    sources = set()
+    sources, built = set(), set()
 
     for idx, (label, cos, frm, to) in enumerate(series):
         sub = frappe._dict(dict(filters))
         sub.company = cos
         sub.from_date, sub.to_date = frm, to
+        # The chosen Fiscal Year belongs to the main range. A comparison range
+        # resets income and expense at the start of its OWN year, or "this
+        # year against last" set year-to-date against part of a year.
+        if (frm, to) != (filters.from_date, filters.to_date):
+            sub.fiscal_year = None
         sub._pl_reset_date = _pl_reset_date(sub)
         rows = builder(sub, cos)
         sources.add(sub.get("_source") or "live")
+        if sub.get("_source_built_at"):
+            built.add(str(sub._source_built_at))
 
         for r in rows:
             if r.get("is_total"):
@@ -169,19 +192,60 @@ def _build_comparison(filters, companies):
             key = _compare_key(r, view)
             slot = merged.get(key)
             if not slot:
-                slot = merged[key] = {
-                    "label": r.get("account_name") or r.get("party_name"),
-                    "account": r.get("account") or key,
-                    "parent_account": r.get("parent_account"),
-                    "indent": r.get("indent", 0),
-                    "is_group_account": r.get("is_group_account", 0),
-                    "party_type": r.get("party_type"),
-                    "party": r.get("party"),
-                    "currency": r.get("currency"),
-                }
+                slot = merged[key] = _compare_slot(r, key)
                 order.append(key)
             slot[f"s{idx}"] = flt(r.get("closing_debit")) - flt(r.get("closing_credit"))
 
+    return _comparison_result(filters, series, view, mode, merged, order, sources, built)
+
+
+def _compare_companies(filters, companies, series, view, builder):
+    """Compare = Company: ONE run over every company with company columns,
+    each company's signed closing becoming its series.
+
+    Run company by company, each series was a one-company trial balance keyed
+    by that company's own account names ("Cash - A", "Cash - B"), so no two
+    companies ever met on a row: company A's tree printed with B's column
+    blank, then B's tree below it. One run merges the same account across
+    companies exactly as the consolidated view does, and a trust reads the
+    monthly aggregate instead of querying each college live."""
+    sub = frappe._dict(dict(filters))
+    sub.compare = None
+    sub.view = view
+    sub.company_columns = 1
+    rows = builder(sub, companies)
+
+    merged, order = {}, []
+    for r in rows:
+        if r.get("is_total"):
+            continue
+        key = _compare_key(r, view)
+        slot = merged[key] = _compare_slot(r, key)
+        order.append(key)
+        for idx, c in enumerate(r.get("cv") or []):
+            # Closing Dr less Closing Cr: the same signed figure whether or
+            # not the company's own balance was netted onto one side.
+            slot[f"s{idx}"] = (flt(c[4]) - flt(c[5])) if c else 0.0
+
+    return _comparison_result(filters, series, view, "Company", merged, order,
+                              {sub.get("_source") or "live"},
+                              {str(sub._source_built_at)} if sub.get("_source_built_at") else set())
+
+
+def _compare_slot(row, key):
+    return {
+        "label": row.get("account_name") or row.get("party_name"),
+        "account": row.get("account") or key,
+        "parent_account": row.get("parent_account"),
+        "indent": row.get("indent", 0),
+        "is_group_account": row.get("is_group_account", 0),
+        "party_type": row.get("party_type"),
+        "party": row.get("party"),
+        "currency": row.get("currency"),
+    }
+
+
+def _comparison_result(filters, series, view, mode, merged, order, sources, built=()):
     rows = []
     for key in order:
         slot = merged[key]
@@ -189,9 +253,10 @@ def _build_comparison(filters, companies):
             slot.setdefault(f"s{idx}", 0.0)
         if len(series) == 2:
             slot["variance"] = flt(slot["s0"]) - flt(slot["s1"])
-        if any(abs(flt(slot.get(f"s{i}"))) >= 0.005 for i in range(len(series))) \
-                or filters.get("show_zero_values"):
+        if (any(abs(flt(slot.get(f"s{i}"))) >= 0.005 for i in range(len(series)))
+                or filters.get("show_zero_values")):
             rows.append(slot)
+    rows = _keep_ancestors(rows, [merged[k] for k in order])
 
     # Each series contributes a SIGNED net (debit-positive), so summing the
     # root nodes yields nil on a ledger that ties. Labelling that "Total"
@@ -210,11 +275,33 @@ def _build_comparison(filters, companies):
     columns = _comparison_columns(series, view)
     src = "aggregate" if sources == {"aggregate"} else (
         "mixed" if len(sources) > 1 else "live")
+    # When the aggregate was built, as the trial balance itself says: a trust
+    # compared by company reads it, and it can lag the live ledger by a day.
+    stamp = _(" · built {0}").format(min(built)[:16]) if built and src != "live" else ""
     message = _("<b>{0}</b> series &nbsp;·&nbsp; {1} &nbsp;·&nbsp; {2}").format(
         len(series), _("comparing by {0}").format(mode.lower()),
-        _("monthly aggregate") if src == "aggregate" else
-        (_("mixed sources") if src == "mixed" else _("live GL")))
+        (_("monthly aggregate") + stamp) if src == "aggregate" else
+        ((_("mixed sources") + stamp) if src == "mixed" else _("live GL")))
     return columns, rows, message, None, None
+
+
+def _keep_ancestors(kept, ordered):
+    """``kept`` plus every group above a kept row, in ``ordered``'s order.
+
+    A group whose balance nets to nil in every series (a receivable at 100
+    beside an advance at -100) was dropped while the accounts under it stayed,
+    so they printed under whatever group came before it."""
+    by_key = {r["account"]: r for r in ordered}
+    keep = {id(r) for r in kept}
+    for r in kept:
+        cur, guard = r, 0
+        while cur.get("parent_account") and guard < 30:
+            cur = by_key.get(cur["parent_account"])
+            if not cur:
+                break
+            keep.add(id(cur))
+            guard += 1
+    return [r for r in ordered if id(r) in keep]
 
 
 def _compare_key(row, view):
@@ -224,17 +311,19 @@ def _compare_key(row, view):
 
 
 def _comparison_columns(series, view):
+    # Wide enough for "01-04-2026 to 31-03-2027" and for a crore figure: at
+    # 150 both were cut off, and the datatable cuts without an ellipsis.
     label = _("Party") if view == VIEW_PARTY else _("Account")
     cols = [{"fieldname": "label", "label": label, "fieldtype": "Data",
              "width": 300}]
     for idx, (name, _cos, _f, _t) in enumerate(series):
         cols.append({"fieldname": f"s{idx}", "label": name,
                      "fieldtype": "Currency", "options": "currency",
-                     "width": 150})
+                     "width": 215})
     if len(series) == 2:
         cols.append({"fieldname": "variance", "label": _("Variance"),
                      "fieldtype": "Currency", "options": "currency",
-                     "width": 150})
+                     "width": 215})
     cols.append({"fieldname": "currency", "label": _("Currency"),
                  "fieldtype": "Link", "options": "Currency", "hidden": 1})
     return cols
@@ -384,7 +473,7 @@ def _gl_aggregate(companies, group_cols, filters, opening):
         return []
 
     out = []
-    for company in companies:
+    for company in _touched_companies(companies, filters):
         out.extend(_gl_aggregate_one(company, group_cols, filters, opening))
     return out
 
@@ -415,19 +504,7 @@ def _gl_aggregate_one(company, group_cols, filters, opening):
         where.append("gle.posting_date BETWEEN %(from_date)s AND %(to_date)s")
         where.append("gle.is_opening = 'No'")
 
-    if filters.get("cost_center"):
-        cc = filters.get("cost_center")
-        params["cost_center"] = tuple(cc if isinstance(cc, (list, tuple)) else [cc])
-        where.append("gle.cost_center IN %(cost_center)s")
-
-    if filters.get("project"):
-        pr = filters.get("project")
-        params["project"] = tuple(pr if isinstance(pr, (list, tuple)) else [pr])
-        where.append("gle.project IN %(project)s")
-
-    if filters.get("party_type_filter"):
-        params["ptf"] = filters.get("party_type_filter")
-        where.append("gle.party_type = %(ptf)s")
+    where.extend(_narrowing(filters, params))
 
     select = ", ".join(f"gle.{c} AS {c}" for c in group_cols)
     group = ", ".join(f"gle.{c}" for c in group_cols)
@@ -441,6 +518,67 @@ def _gl_aggregate_one(company, group_cols, filters, opening):
         WHERE {' AND '.join(where)}
         GROUP BY {group}
     """, params, as_dict=True)
+
+
+# Filters that narrow the ledger to part of it. The monthly aggregate is kept
+# per (month, company, account, party) and carries none of them.
+_NARROWING_FILTERS = (("cost_center", "Cost Center"), ("project", "Project"),
+                      ("party_type_filter", "Party Type"))
+
+
+def _narrowing(filters, params):
+    """WHERE clauses for the narrowing filters, filling ``params``.
+
+    Shared by the slice and the carry-forward, so the computed row is what
+    the fiscal-year reset removed from THIS slice, not from the whole ledger."""
+    where = []
+    if filters.get("cost_center"):
+        cc = filters.get("cost_center")
+        params["cost_center"] = tuple(cc if isinstance(cc, (list, tuple)) else [cc])
+        where.append("gle.cost_center IN %(cost_center)s")
+
+    if filters.get("project"):
+        pr = filters.get("project")
+        params["project"] = tuple(pr if isinstance(pr, (list, tuple)) else [pr])
+        where.append("gle.project IN %(project)s")
+
+    if filters.get("party_type_filter"):
+        params["ptf"] = filters.get("party_type_filter")
+        where.append("gle.party_type = %(ptf)s")
+    return where
+
+
+def _touched_companies(companies, filters):
+    """The companies, in order, whose ledger a narrowing filter matches at all.
+
+    A company with no row on the selected project or cost centre adds
+    nothing to the slice or to the carry-forward, so leaving it out changes
+    no figure. It is what keeps a Project filter usable on a trust: GL Entry
+    has no index on project, so every per-company query reads that company's
+    whole ledger, and 34 companies took 104s on the test ledger against
+    gunicorn's 120s worker limit. One pass finds the companies that carry
+    the project and only those are queried. Answers are kept per company on
+    the request's filters; they do not depend on the dates."""
+    params = {}
+    where = _narrowing(filters, params)
+    if not where or not companies:
+        return list(companies)
+
+    known = filters.get("_touched")
+    if known is None:
+        known = filters["_touched"] = {}
+    unknown = [c for c in companies if c not in known]
+    if unknown:
+        params["companies"] = tuple(unknown)
+        hit = set(frappe.db.sql_list(f"""
+            SELECT DISTINCT gle.company FROM `tabGL Entry` gle
+            WHERE gle.company IN %(companies)s
+              AND gle.is_cancelled = 0
+              AND {' AND '.join(where)}
+        """, params))
+        for c in unknown:
+            known[c] = c in hit
+    return [c for c in companies if known[c]]
 
 
 def _slice(companies, group_cols, filters):
@@ -459,17 +597,27 @@ def _slice(companies, group_cols, filters):
     live_threshold = int(filters.get("live_company_threshold") or 3)
     wants_fast = len(companies) > live_threshold
 
+    # The aggregate cannot narrow by these. Served from it anyway, the
+    # filter was dropped without a word: a trust under a Cost Center filter
+    # came back as its whole ledger, figure for figure.
+    narrowed = [_(label) for key, label in _NARROWING_FILTERS if filters.get(key)]
+
     if wants_fast and not filters.get("force_live"):
-        if tb_aggregate.can_serve(companies, filters.from_date, filters.to_date):
+        if narrowed:
+            filters._source_note = _(
+                "read from the live ledger: the monthly aggregate cannot "
+                "filter by {0}").format(", ".join(narrowed))
+        elif tb_aggregate.can_serve(companies, filters.from_date, filters.to_date):
             filters._source = "aggregate"
             filters._source_built_at = tb_aggregate.built_at()
             return tb_aggregate.fetch(companies, group_cols,
                                       filters.from_date, filters.to_date,
                                       filters.get("_pl_reset_date"))
-        filters._source_note = _(
-            "the monthly aggregate cannot answer this request — either it "
-            "does not cover every selected company, or the dates are not "
-            "whole months")
+        else:
+            filters._source_note = _(
+                "the monthly aggregate cannot answer this request — either it "
+                "does not cover every selected company, or the dates are not "
+                "whole months")
 
     filters._source = "live"
     return _slice_live(companies, group_cols, filters)
@@ -531,11 +679,54 @@ def _has_value(row, tol=0.005):
     return any(abs(flt(row.get(f))) >= tol for f in VALUE_FIELDS)
 
 
+# ── company columns ───────────────────────────────────────────────────
+# With two or more companies selected every figure above is consolidated.
+# "Company columns" keeps each company's own figure beside it: a row then
+# carries ``cv``, a list index-aligned with the resolved companies (the page
+# receives that list as ``companies``), each entry the six VALUE_FIELDS in
+# order, or None where the company has nothing on that row. Lists rather
+# than dicts keyed by company name: a 34-company trust has ~800 rows.
+
+COMPANY_COLUMN_VIEWS = (VIEW_ACCOUNT, VIEW_PARTY)
+
+
+def _company_columns(filters, companies):
+    """Per-company figures were asked for and mean something here: two or
+    more companies, in a view whose rows are shared across companies.
+
+    Account -> Party lists each company's real accounts (one company per
+    row) and By Company already has one row per company, so neither has a
+    second company to put beside the first."""
+    return (bool(filters.get("company_columns")) and len(companies) > 1
+            and (filters.get("view") or VIEW_ACCOUNT) in COMPANY_COLUMN_VIEWS)
+
+
+def _add_values(into, values):
+    for f in VALUE_FIELDS:
+        into[f] = flt(into.get(f)) + flt(values.get(f))
+
+
+def _cv(per_company, companies):
+    """``{company: values}`` -> the row's ``cv`` list, aligned with companies."""
+    out = []
+    for co in companies:
+        v = per_company.get(co)
+        out.append([round(flt(v[f]), 2) for f in VALUE_FIELDS]
+                   if v and _has_value(v) else None)
+    return out
+
+
+def _cv_has_value(cv):
+    return any(c and any(abs(x) >= 0.005 for x in c) for c in (cv or []))
+
+
 def _total_row(rows, label, only_top_level=False):
     total = _blank_row()
     total.update({"account": f"'{label}'", "account_name": f"'{label}'",
                   "party": f"'{label}'", "company": f"'{label}'",
                   "is_total": 1, "indent": 0, "has_value": True})
+    width = max((len(r["cv"]) for r in rows if r and r.get("cv")), default=0)
+    sums = [[0.0] * len(VALUE_FIELDS) for _i in range(width)]
     for r in rows:
         if r.get("is_total"):
             continue
@@ -543,6 +734,15 @@ def _total_row(rows, label, only_top_level=False):
             continue
         for f in VALUE_FIELDS:
             total[f] += flt(r.get(f))
+        for i, c in enumerate(r.get("cv") or []):
+            if c:
+                for j, x in enumerate(c):
+                    sums[i][j] += x
+    if width:
+        # Each company's own column, summed the way the consolidated one is:
+        # its Opening and Closing come to that company's own difference.
+        total["cv"] = [[round(x, 2) for x in s] if any(abs(x) >= 0.005 for x in s) else None
+                       for s in sums]
     return total
 
 
@@ -626,6 +826,77 @@ def _merge_key(acc, multi):
     return "".join((acc.account_name or "").lower().split())
 
 
+# Separates a merge key from what splits it. A normalised name has no
+# whitespace and an account number no control characters, so it never
+# occurs inside a key of its own.
+KEY_SEP = "\x1f"
+# Marks the group of an account that is a group in one company and a ledger
+# in another. Doubled, so no split by placement (key, separator, parent key)
+# can arrive at it: no parent key starts with the separator.
+GROUP_SUFFIX = KEY_SEP * 2 + "group"
+
+
+def _merge_keys(accounts, companies):
+    """``{real account name: row key}`` across several companies, and the keys
+    split off by placement: ``{key: parent key}``.
+
+    ``_merge_key`` folds the same account across companies by name or number.
+    Two things then keep it apart again, because the colleges' charts have
+    drifted:
+
+    * An account that is a group in one company and a ledger in another
+      (Secured Loans, on the dev data) is two rows. As one, hiding group
+      accounts either dropped the ledger's balance or counted the group's
+      children twice, and one college read out by 16.6 crore.
+    * An account that companies file under different parents is a row per
+      parent. The placement most companies share keeps the plain key; the
+      others become their own rows under their own parents. Merged, the row
+      followed whichever company was read last: one college filing
+      Temporary Opening under Equity carried every college's Temporary
+      Opening into Source of Funds, about 110 crore each on a ten-college
+      trust, and no college's column matched its own trial balance.
+
+    Split this way every row sits under one parent, every group is the sum of
+    the rows under it, and each company's figures roll up exactly as in its
+    own chart. Ties go to the company listed first."""
+    rank = {co: i for i, co in enumerate(companies)}
+    by_name = {a.name: a for a in accounts}
+    keys = {a.name: _merge_key(a, True) for a in accounts}
+
+    kinds = {}
+    for a in accounts:
+        kinds.setdefault(keys[a.name], set()).add(bool(a.is_group))
+    for a in accounts:
+        if a.is_group and len(kinds[keys[a.name]]) > 1:
+            keys[a.name] += GROUP_SUFFIX
+
+    ordered = sorted(accounts, key=lambda a: (rank.get(a.company, len(rank)), a.lft or 0))
+    apart = {}
+    # A split parent can split its children in turn, so repeat until nothing
+    # moves; keys only ever get more specific, so this ends.
+    for _guard in range(32):
+        groups = {}
+        for a in ordered:
+            pk = keys.get(a.parent_account) if a.parent_account in by_name else None
+            groups.setdefault(keys[a.name], {}).setdefault(pk, []).append(a)
+        moved = False
+        for k, by_parent in groups.items():
+            if len(by_parent) < 2:
+                continue
+            moved = True
+            keep = max(by_parent, key=lambda pk: len(by_parent[pk]))   # first-seen on ties
+            for pk, accs in by_parent.items():
+                if pk == keep:
+                    continue
+                nk = f"{k}{KEY_SEP}{pk or ''}"
+                apart[nk] = pk
+                for a in accs:
+                    keys[a.name] = nk
+        if not moved:
+            break
+    return keys, apart
+
+
 def _build_by_account(filters, companies):
     multi = len(companies) > 1
     accounts = _account_master(companies)
@@ -633,12 +904,20 @@ def _build_by_account(filters, companies):
         return []
 
     values = _slice(companies, ["account"], filters)
+    # Company columns need no query of their own: the slice is keyed by REAL
+    # account name, and every real account belongs to exactly one company.
+    cocols = _company_columns(filters, companies)
+    filters._company_columns = cocols
 
     # Fold per-company accounts onto their merge key.
     by_name = {a.name: a for a in accounts}
+    if multi:
+        keys, apart = _merge_keys(accounts, companies)
+    else:
+        keys, apart = {a.name: a.name for a in accounts}, {}
     nodes = {}
     for acc in accounts:
-        k = _merge_key(acc, multi)
+        k = keys[acc.name]
         node = nodes.get(k)
         if not node:
             node = nodes[k] = {
@@ -648,21 +927,29 @@ def _build_by_account(filters, companies):
                 "parent_key": None,
                 "root_type": acc.root_type,
                 "account_type": acc.account_type,
+                "is_control": _is_control(acc.account_type, acc.account_name),
                 "is_group": acc.is_group,
                 "lft": acc.lft,
                 "members": [],
+                "member_companies": [],
+                "co": {},
                 **_blank_row(),
             }
         node["members"].append(acc.name)
+        node["member_companies"].append(acc.company)
         if acc.parent_account:
             parent = by_name.get(acc.parent_account)
             if parent:
-                node["parent_key"] = _merge_key(parent, multi)
+                # Every member of a row shares its parent: _merge_keys splits
+                # the ones that do not.
+                node["parent_key"] = keys[parent.name]
 
         v = values.get((acc.name,))
         if v:
             for f in VALUE_FIELDS:
                 node[f] += flt(v[f])
+            if cocols:
+                _add_values(node["co"].setdefault(acc.company, _blank_row()), v)
 
     # Roll leaf values up into ancestors, deepest first so a value lands in
     # every ancestor exactly once.
@@ -678,12 +965,28 @@ def _build_by_account(filters, companies):
         if pk and pk in nodes and pk != node["key"]:
             for f in VALUE_FIELDS:
                 nodes[pk][f] += flt(node[f])
+            for co, v in node["co"].items():
+                _add_values(nodes[pk]["co"].setdefault(co, _blank_row()), v)
+
+    # A row split off by placement says where it sits, or two rows of one name
+    # read as a duplicate once group accounts are hidden.
+    for k, pk in apart.items():
+        node = nodes.get(k)
+        if node:
+            parent = nodes.get(pk)
+            node["account_name"] = (
+                _("{0} (under {1})").format(node["account_name"], parent["account_name"])
+                if parent else _("{0} (at the top)").format(node["account_name"]))
 
     show_net = filters.get("show_net_values")
     rows = []
     for node in _tree_order(nodes, depth):
         if show_net:
             _net_off(node, _natural_side(node["root_type"]))
+            # Each company nets on its own: A's 100 Dr beside B's 40 Cr is not
+            # "60 Dr in both".
+            for v in node["co"].values():
+                _net_off(v, _natural_side(node["root_type"]))
         row = {
             "account": node["key"],
             "account_name": node["account_name"],
@@ -697,14 +1000,24 @@ def _build_by_account(filters, companies):
         for f in VALUE_FIELDS:
             row[f] = flt(node[f])
         row["has_value"] = _has_value(row)
+        if cocols:
+            row["cv"] = _cv(node["co"], companies)
+            # A merged account at 100 Dr in one college and 100 Cr in another
+            # nets to nil consolidated, and is still two balances to show.
+            row["has_value"] = row["has_value"] or _cv_has_value(row["cv"])
 
         # A control account can be opened in place to reveal the parties
         # behind it, so it carries the real account names it merges. Only
         # control accounts — attaching the member list to all 800 rows of a
         # 34-company trust would bloat the payload for no purpose.
-        if node["account_type"] in CONTROL_ACCOUNT_TYPES and not node["is_group"]:
+        if node["is_control"] and not node["is_group"]:
             row["is_control"] = 1
             row["members"] = node["members"]
+            # Which company each of those accounts is, so a party opened from
+            # one company's column reaches that company's account, and a
+            # combined row spanning several companies says so instead of
+            # opening the first one's.
+            row["member_companies"] = node["member_companies"]
 
         rows.append(row)
 
@@ -719,7 +1032,11 @@ def _build_by_account(filters, companies):
     if not filters.get("show_zero_values"):
         rows = _drop_zero_keeping_ancestors(rows)
 
-    carry = _unclosed_pl_row(companies, filters, _company_currency(companies[0]))
+    if cocols:
+        carry = _unclosed_pl_row_by_company(companies, filters,
+                                            _company_currency(companies[0]))
+    else:
+        carry = _unclosed_pl_row(companies, filters, _company_currency(companies[0]))
     if carry:
         rows.append(carry)
 
@@ -746,9 +1063,69 @@ def _unclosed_pl_row(companies, filters, currency):
 
     Returns None when the reset is off or there is nothing to carry.
     """
-    reset = filters.get("_pl_reset_date")
-    if not reset:
+    return _carry_row(_unclosed_pl_net(companies, filters), currency)
+
+
+def _unclosed_pl_row_by_company(companies, filters, currency):
+    """The same balancing line, with each company's share in its own column.
+
+    Without it no company column ties: each college's balance sheet is short
+    by its own unclosed prior-year result, exactly as By Company found. The
+    consolidated figure is the sum of the shares — the live path computes it
+    per company anyway. Shares can cancel (one college's loss, another's
+    profit), so the line stays whenever any company has one."""
+    shares = _unclosed_pl_shares(companies, filters)
+    live = [s for s in shares.values() if abs(s) >= 0.005]
+    if not live:
         return None
+    net = sum(shares.values())
+    # The shares cancel: nil consolidated, and still a figure in each column.
+    row = _carry_row(net if abs(net) >= 0.005 else 1.0, currency)
+    if abs(net) < 0.005:
+        row.update(_blank_row())
+    if any(s > 0 for s in live) and any(s < 0 for s in live):
+        # One college's loss beside another's profit: "Accumulated Loss" over
+        # a column reading Cr would be wrong for that college. Each cell's
+        # Dr / Cr says which it is.
+        row["account_name"] = _("Accumulated Profit / Loss b/f — P&L never closed")
+    row["cv"] = _cv({co: _carry_values(s) for co, s in shares.items()}, companies)
+    return row
+
+
+def _unclosed_pl_shares(companies, filters):
+    """``_unclosed_pl_net`` company by company: ``{company: net}``.
+
+    From the same tier as the rest of the report. On the aggregate it is one
+    grouped query rather than one per company; live, ``_unclosed_pl_net``
+    already queries per company, so the arithmetic is the same either way."""
+    reset = filters.get("_pl_reset_date")
+    if not reset or not companies:
+        return {}
+    if filters.get("_source") == "aggregate":
+        from dux_voucher.dux_voucher.api import tb_aggregate
+        return {co: flt(net) for co, net in tb_aggregate.unclosed_pl(
+            companies, filters.from_date, filters.to_date, reset,
+            by_company=True).items()}
+    return {co: flt(_unclosed_pl_net([co], filters))
+            for co in _touched_companies(companies, filters)}
+
+
+def _carry_values(net):
+    """A signed carry (Dr-positive) as the six value fields of its row."""
+    v = _blank_row()
+    side = "debit" if net > 0 else "credit"
+    v[f"opening_{side}"] = v[f"closing_{side}"] = abs(flt(net))
+    return v
+
+
+def _unclosed_pl_net(companies, filters):
+    """The prior-year P&L the reset removed, signed Dr-positive (a loss is
+    positive). 0.0 when the reset is off.
+
+    Must run after _slice(): it reads the tier _slice() chose."""
+    reset = filters.get("_pl_reset_date")
+    if not reset or not companies:
+        return 0.0
 
     # Take it from whichever tier served the rest of the report. Querying
     # live here while the balances came from the aggregate was measurably
@@ -756,15 +1133,19 @@ def _unclosed_pl_row(companies, filters, currency):
     # milliseconds and then this held the request open for ~40s.
     if filters.get("_source") == "aggregate":
         from dux_voucher.dux_voucher.api import tb_aggregate
-        net = flt(tb_aggregate.unclosed_pl(
+        return flt(tb_aggregate.unclosed_pl(
             companies, filters.from_date, filters.to_date, reset))
-        return _carry_row(net, currency)
 
     # Per company, for the same reason as _gl_aggregate: one IN-list
     # group-by across a trust is what blew the worker timeout.
     net = 0.0
-    for company in companies:
-        row = frappe.db.sql("""
+    for company in _touched_companies(companies, filters):
+        params = {"company": company, "from_date": filters.from_date,
+                  "to_date": filters.to_date, "pl_reset": reset}
+        # The slice's own narrowing: under a Cost Center filter this is that
+        # cost centre's prior-year result, not the whole ledger's.
+        narrow = "".join(f"\n              AND {w}" for w in _narrowing(filters, params))
+        row = frappe.db.sql(f"""
             SELECT COALESCE(SUM(gle.debit), 0)  AS debit,
                    COALESCE(SUM(gle.credit), 0) AS credit
             FROM `tabGL Entry` gle
@@ -775,13 +1156,12 @@ def _unclosed_pl_row(companies, filters, currency):
               AND ( gle.posting_date < %(from_date)s
                     OR (gle.is_opening = 'Yes'
                         AND gle.posting_date BETWEEN %(from_date)s AND %(to_date)s) )
-              AND gle.posting_date < %(pl_reset)s
-        """, {"company": company, "from_date": filters.from_date,
-              "to_date": filters.to_date, "pl_reset": reset}, as_dict=True)
+              AND gle.posting_date < %(pl_reset)s{narrow}
+        """, params, as_dict=True)
         if row:
             net += flt(row[0].debit) - flt(row[0].credit)
 
-    return _carry_row(net, currency)
+    return net
 
 
 def _carry_row(net, currency):
@@ -917,7 +1297,18 @@ def _company_currency(company):
 # ══════════════════════════════════════════════════════════════════════
 
 def _build_by_party(filters, companies):
-    values = _slice(companies, ["party_type", "party"], filters)
+    cocols = _company_columns(filters, companies)
+    filters._company_columns = cocols
+    if cocols:
+        # The same slice with the company kept apart; the consolidated row is
+        # its sum, as it is when the live path queries company by company.
+        values, per_co = {}, {}
+        for (pt, p, co), v in _slice(companies, ["party_type", "party", "company"],
+                                     filters).items():
+            _add_values(values.setdefault((pt, p), _blank_row()), v)
+            _add_values(per_co.setdefault((pt, p), {}).setdefault(co, _blank_row()), v)
+    else:
+        values, per_co = _slice(companies, ["party_type", "party"], filters), {}
     show_net = filters.get("show_net_values")
     currency = _company_currency(companies[0])
 
@@ -928,9 +1319,10 @@ def _build_by_party(filters, companies):
     for (party_type, party), v in values.items():
         if not party:
             continue
+        natural = "debit" if party_type == "Customer" else "credit"
         row = dict(v)
         if show_net:
-            _net_off(row, "debit" if party_type == "Customer" else "credit")
+            _net_off(row, natural)
         row.update({
             "party_type": party_type,
             "party": party,
@@ -939,6 +1331,15 @@ def _build_by_party(filters, companies):
             "indent": 0,
         })
         row["has_value"] = _has_value(row)
+        if cocols:
+            own = per_co.get((party_type, party)) or {}
+            if show_net:
+                for cv in own.values():
+                    _net_off(cv, natural)
+            row["cv"] = _cv(own, companies)
+            # A supplier owed 100 by one college and owing 100 to another
+            # nets to nil, and is still two balances.
+            row["has_value"] = row["has_value"] or _cv_has_value(row["cv"])
         if row["has_value"] or filters.get("show_zero_values"):
             rows.append(row)
 
@@ -974,10 +1375,19 @@ def _build_account_party(filters, companies):
     carries GL with no party at all — an explicit Unattributed row. That
     row is not an error state: on this dataset most Receivable/Payable
     movement has no party, so hiding it would misrepresent the ledger.
+
+    A plain account (not a control account) with no party on any line is
+    listed without children: its only child would be an Unattributed row
+    repeating its own figure.
     """
     values = _slice(companies, ["account", "party_type", "party"], filters)
     if not values:
-        return []
+        # Nothing in the period or the opening can still leave last year's
+        # result to carry: a Project seen only on last year's expense lines.
+        # By Account shows that carry, so this view must too.
+        carry = (None if filters.get("control_accounts_only") else
+                 _unclosed_pl_row(companies, filters, _company_currency(companies[0])))
+        return [carry, _total_row([carry], _("Total"), only_top_level=True)] if carry else []
 
     acc_meta = {a.name: a for a in _account_master(companies)}
     currency = _company_currency(companies[0])
@@ -998,7 +1408,7 @@ def _build_account_party(filters, companies):
         # Only control accounts are interesting here; a plain expense
         # account has no sub-ledger to reconcile against.
         if filters.get("control_accounts_only") and meta and \
-                meta.account_type not in CONTROL_ACCOUNT_TYPES:
+                not _is_control(meta.account_type, meta.account_name):
             continue
 
         children = per_account[account]
@@ -1018,12 +1428,26 @@ def _build_account_party(filters, companies):
             "indent": 0,
             "is_group_account": 0,
             "account_type": meta.account_type if meta else None,
+            # Whose account it is, so a drill across companies opens that
+            # company's ledger, for the parties under it too. Not "company":
+            # the page's row filter searches that, and every row of a college
+            # would match its name.
+            "account_company": meta.company if meta else None,
             "currency": currency,
         })
         parent_row["has_value"] = _has_value(parent_row)
         if not parent_row["has_value"] and not filters.get("show_zero_values"):
             continue
         rows.append(parent_row)
+
+        # Under a plain account with no party on any line, the only child is
+        # an Unattributed row repeating the account's own figure: 531 of them
+        # on a seven-company trust in testing, burying the control accounts
+        # this view exists for. Control accounts keep theirs (there it is the
+        # point), and a plain account that does carry parties still opens.
+        if meta and not _is_control(meta.account_type, meta.account_name) \
+                and not any(p for _pt, p, _v in children):
+            continue
 
         for party_type, party, v in sorted(
                 children, key=lambda c: (c[0] or "", c[1] or "")):
@@ -1049,6 +1473,15 @@ def _build_account_party(filters, companies):
             if child["has_value"] or filters.get("show_zero_values"):
                 rows.append(child)
 
+    # The same balancing line By Account carries: P&L accounts' opening is
+    # reset at the fiscal-year boundary, so without it this view read "out"
+    # by the whole prior-year result. Not when only control accounts are
+    # listed — a subset of the ledger was never going to tie.
+    if not filters.get("control_accounts_only"):
+        carry = _unclosed_pl_row(companies, filters, currency)
+        if carry:
+            rows.append(carry)
+
     rows.append(_total_row(rows, _("Total"), only_top_level=True))
     return rows
 
@@ -1061,8 +1494,32 @@ def _build_by_company(filters, companies):
     values = _slice(companies, ["company"], filters)
     show_net = filters.get("show_net_values")
     rows = []
-    for (company,), v in values.items():
+    # Every company, not only the ones the slice returned. Under a Cost Center
+    # or Project filter a college can have nothing in the period and nothing in
+    # its opening (the reset took out last year's income and expense) and still
+    # carry last year's result for that cost centre. By Account counts it, so
+    # it needs a row here too, or the two views disagree by that amount.
+    for company in companies:
+        v = values.get((company,))
+        carry = _unclosed_pl_net([company], filters)
+        if v is None:
+            if abs(carry) < 0.005:
+                continue
+            v = _blank_row()
         row = dict(v)
+        # By Account balances the fiscal-year P&L reset with one computed
+        # "Accumulated Loss/Profit b/f" row. A company row is that company's
+        # whole ledger, so its own share of that line belongs inside it.
+        # Without it every company read "out" by its own unclosed prior-year
+        # result: hundreds of crores on a seven-company trust in testing,
+        # where By Account showed only the ledger's real difference. Folded
+        # into opening and closing on its own side, a company whose books tie
+        # nets to nil and one that does not shows its real difference.
+        if abs(carry) >= 0.005:
+            side = "debit" if carry > 0 else "credit"
+            row[f"opening_{side}"] = flt(row.get(f"opening_{side}")) + abs(carry)
+            row[f"closing_{side}"] = flt(row.get(f"closing_{side}")) + abs(carry)
+            row["carry_forward"] = carry
         if show_net:
             # A whole company nets to whichever side it lands on; treat
             # debit as natural so the sign convention stays predictable.
@@ -1085,7 +1542,11 @@ def _build_by_company(filters, companies):
 # COLUMNS
 # ══════════════════════════════════════════════════════════════════════
 
-def _money(fieldname, label, width=130):
+def _money(fieldname, label, width=165):
+    # The datatable cuts a figure off without an ellipsis, so a short column
+    # shows a different number. 130 lost the last digit of a college's crore
+    # figures (135 px) and of most of a trust's (149 px); 165 holds anything
+    # under 10,000 crore.
     return {"fieldname": fieldname, "label": label, "fieldtype": "Currency",
             "options": "currency", "width": width}
 
@@ -1145,18 +1606,24 @@ def _build_message(filters, companies, data):
 
     if total:
         diff = flt(total["closing_debit"]) - flt(total["closing_credit"])
-        if abs(diff) < 0.005:
+        if filters.get("view") == VIEW_PARTY:
+            # Most of a ledger has no party, so a list of parties never ties:
+            # its total is where the parties stand on balance, not an error.
+            bits.append(_("net of parties {0}").format(_dr_cr(diff)))
+        elif abs(diff) < 0.005:
             bits.append(_("<span style='color:#146B4A'>&#10003; tied</span>"))
         else:
             bits.append(_("<span style='color:#B3261E'>&#9888; out of balance "
                           "by {0}</span>").format(frappe.format_value(
                               diff, {"fieldtype": "Currency"})))
 
-    carry = next((r for r in data if r.get("is_computed")), None)
+    # By Company folds each company's share into its own row instead.
+    carry = next((r for r in data if r.get("is_computed") or r.get("carry_forward")), None)
     if carry:
         bits.append(_("<span style='color:#A65A00'>includes a computed "
                       "carry-forward — no Period Closing Voucher has been "
-                      "run for this company</span>"))
+                      "run for {0}</span>").format(
+                          _("this company") if len(companies) == 1 else _("these companies")))
 
     mism = [r for r in data if r.get("mismatch")]
     if mism:
@@ -1170,17 +1637,30 @@ def _build_message(filters, companies, data):
     return "  &nbsp;·&nbsp;  ".join(bits)
 
 
+def _dr_cr(net):
+    """A signed Dr-positive figure as "₹ 1,234.00 Dr" / "Cr", or nil."""
+    if abs(flt(net)) < 0.005:
+        return _("nil")
+    return "{0} {1}".format(frappe.format_value(abs(net), {"fieldtype": "Currency"}),
+                            "Dr" if net > 0 else "Cr")
+
+
 def _summary(data, filters):
     total = next((r for r in data if r.get("is_total")), None)
     if not total:
         return None
     diff = flt(total["closing_debit"]) - flt(total["closing_credit"])
     tied = abs(diff) < 0.005
+    if filters.get("view") == VIEW_PARTY:
+        last = {"label": _("Net of parties"), "value": diff, "datatype": "Currency",
+                "indicator": "blue"}
+    else:
+        last = {"label": _("Difference"), "value": diff, "datatype": "Currency",
+                "indicator": "green" if tied else "red"}
     return [
         {"label": _("Closing (Dr)"), "value": flt(total["closing_debit"]),
          "datatype": "Currency", "indicator": "blue"},
         {"label": _("Closing (Cr)"), "value": flt(total["closing_credit"]),
          "datatype": "Currency", "indicator": "blue"},
-        {"label": _("Difference"), "value": diff, "datatype": "Currency",
-         "indicator": "green" if tied else "red"},
+        last,
     ]

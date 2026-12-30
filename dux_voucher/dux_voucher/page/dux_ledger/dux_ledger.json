@@ -4,13 +4,32 @@
  "docstatus": 0,
  "doctype": "Page",
  "idx": 0,
- "modified": "2026-04-06 23:26:28.180005",
+ "modified": "2026-11-20 06:45:00.000000",
  "modified_by": "Administrator",
  "module": "Dux Voucher",
  "name": "dux-ledger",
  "owner": "Administrator",
  "page_name": "dux-ledger",
- "roles": [],
+ "roles": [
+  {
+   "role": "System Manager"
+  },
+  {
+   "role": "Accounts Manager"
+  },
+  {
+   "role": "Accounts User"
+  },
+  {
+   "role": "Auditor"
+  },
+  {
+   "role": "Dux Trial Balance"
+  },
+  {
+   "role": "Dux Trial Balance Manager"
+  }
+ ],
  "script": null,
  "standard": "Yes",
  "style": null,

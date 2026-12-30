@@ -138,6 +138,75 @@ class InterCompanyTransfer(Document):
 		return to_je_name
 
 	# ──────────────────────────────────────────────────────────────
+	# STAGE 2, the other way — the other company booked it by hand
+	#
+	# The other company often enters the money straight from its bank
+	# statement, on its own branch ledger, and never opens the transfer.
+	# Confirming such a transfer would book the same money twice. It is
+	# closed against the entry that already exists instead: nothing is
+	# posted, the transfer records which journal entry carries its
+	# mirror. See api/ic_hand_booking.py for what qualifies.
+	# ──────────────────────────────────────────────────────────────
+	@frappe.whitelist()
+	def close_as_booked_by_hand(self, journal_entry):
+		from dux_voucher.dux_voucher.api import ic_hand_booking as hand
+
+		if not hand.field_ready():
+			frappe.throw(_("This needs a database update first (bench migrate)."))
+		if not journal_entry:
+			frappe.throw(_("Select the journal entry that already booked this transfer."))
+
+		# Lock the transfer and the entry: two people closing two transfers
+		# against one line of one entry must not both get through.
+		now = frappe.db.get_value(
+			"Inter-Company Transfer", self.name, ["docstatus", "mirror_status"],
+			as_dict=True, for_update=True)
+		if not now or now.docstatus != 1:
+			frappe.throw(_("Inter-Company Transfer must be submitted first"))
+		if now.mirror_status == "Completed":
+			frappe.throw(_("This transfer has already been confirmed"))
+		if now.mirror_status == "Cancelled":
+			frappe.throw(_("This transfer has been cancelled"))
+
+		other_company = hand.other_company(self)
+		self._validate_user_can_confirm(other_company)
+		frappe.db.sql("SELECT name FROM `tabJournal Entry` WHERE name = %s FOR UPDATE",
+			(journal_entry,))
+		line = hand.matching_line(self, journal_entry)
+
+		frappe.db.set_value("Inter-Company Transfer", self.name, {
+			hand.FIELD: journal_entry,
+			"mirror_status": "Completed",
+		})
+		self.add_comment("Info", _(
+			"Closed without a new entry: {0} had already booked this in {1} "
+			"({2}, {3}). Closed by {4}.").format(
+				other_company, journal_entry, line.account,
+				frappe.utils.formatdate(line.posting_date), frappe.session.user))
+		return journal_entry
+
+	@frappe.whitelist()
+	def reopen_hand_booking(self):
+		"""Undo close_as_booked_by_hand: the transfer is pending again."""
+		from dux_voucher.dux_voucher.api import ic_hand_booking as hand
+
+		if not hand.field_ready():
+			frappe.throw(_("This needs a database update first (bench migrate)."))
+		now = frappe.db.get_value(
+			"Inter-Company Transfer", self.name, ["docstatus", "mirror_status", hand.FIELD],
+			as_dict=True, for_update=True)
+		if not now or now.docstatus != 1 or not now.get(hand.FIELD):
+			frappe.throw(_("This transfer was not closed against a hand-booked entry."))
+
+		self._validate_user_can_confirm(hand.other_company(self))
+		frappe.db.set_value("Inter-Company Transfer", self.name, {
+			hand.FIELD: None,
+			"mirror_status": "Pending Review",
+		})
+		self.add_comment("Info", _("Reopened by {0}: no longer closed against {1}.").format(
+			frappe.session.user, now.get(hand.FIELD)))
+
+	# ──────────────────────────────────────────────────────────────
 	# Stage 1 JE — Initiating company
 	# ──────────────────────────────────────────────────────────────
 	def _create_initiator_je(self):
@@ -243,76 +312,80 @@ class InterCompanyTransfer(Document):
 			).format(other_company))
 
 	def _get_ic_account(self, company, other_company):
-		"""
-		Find the Branch & Division account in `company`'s COA that
-		represents `other_company`.
+		return get_branch_account(company, other_company)
 
-		Uses the Inter-Company Transfer Settings mapping table.
-		The mapping stores: other_company → branch_account_name.
-		We then look up that account name scoped to `company`.
 
-		Example:
-		  _get_ic_account("GHRCE", "GHRUA")
-		  → Settings says GHRUA maps to account name "GH Raisoni University Amravati"
-		  → Returns the account "GH Raisoni University Amravati - GHRCE"
-		"""
-		# Step 1 — Get the account label from settings mapping
-		account_label = frappe.db.get_value(
-			"IC Company Account Mapping",
-			{"parent": "Inter-Company Transfer Settings", "company": other_company},
-			"account_label",
-		)
+def get_branch_account(company, other_company):
+	"""
+	Find the Branch & Division account in `company`'s COA that
+	represents `other_company`.
 
-		if not account_label:
-			frappe.throw(_(
-				"No Branch & Division account mapping found for <b>{0}</b>.<br><br>"
-				"Please go to <b>Accounting → Inter-Company Transfer Settings</b> "
-				"and add a mapping for <b>{0}</b>."
-			).format(other_company))
+	Uses the Inter-Company Transfer Settings mapping table.
+	The mapping stores: other_company → branch_account_name.
+	We then look up that account name scoped to `company`.
 
-		# Step 2 — Resolve the Branch / Divisions group label (configurable per deployment)
-		branch_group_label = frappe.db.get_single_value(
-			"Inter-Company Transfer Settings", "branch_group_name"
-		) or "Branch / Divisions"
+	Example:
+	  _get_ic_account("GHRCE", "GHRUA")
+	  → Settings says GHRUA maps to account name "GH Raisoni University Amravati"
+	  → Returns the account "GH Raisoni University Amravati - GHRCE"
+	"""
+	# Step 1 — Get the account label from settings mapping
+	account_label = frappe.db.get_value(
+		"IC Company Account Mapping",
+		{"parent": "Inter-Company Transfer Settings", "company": other_company},
+		"account_label",
+	)
 
-		# Step 3 — Find the Branch / Divisions group account in `company`'s COA
-		branch_group = frappe.db.get_value(
-			"Account",
-			{
-				"account_name": branch_group_label,
-				"company": company,
-				"is_group": 1,
-			},
-			"name",
-		)
-
-		if not branch_group:
-			frappe.throw(_(
-				"Could not find <b>{0}</b> group account in <b>{1}</b>'s "
-				"Chart of Accounts.<br><br>"
-				"Please ensure a group account named '{0}' exists under "
-				"Current Assets in {1}'s COA, or update the group name in "
-				"<b>Inter-Company Transfer Settings</b>."
-			).format(branch_group_label, company))
-
-		# Step 4 — Find the account scoped to `company` under that group, matching account_label
-		match = frappe.db.get_value(
-			"Account",
-			{
-				"account_name": account_label,
-				"parent_account": branch_group,
-				"company": company,
-				"is_group": 0,
-				"disabled": 0,
-			},
-			"name",
-		)
-		if match:
-			return match
-
+	if not account_label:
 		frappe.throw(_(
-			"Could not find a Branch & Division account named <b>{0}</b> "
-			"under <b>{1}</b> in <b>{2}</b>'s Chart of Accounts.<br><br>"
-			"Please ensure this account exists, or update the mapping "
-			"in <b>Inter-Company Transfer Settings</b>."
-		).format(account_label, branch_group_label, company))
+			"No Branch & Division account mapping found for <b>{0}</b>.<br><br>"
+			"Please go to <b>Accounting → Inter-Company Transfer Settings</b> "
+			"and add a mapping for <b>{0}</b>."
+		).format(other_company))
+
+	# Step 2 — Resolve the Branch / Divisions group label (configurable per deployment)
+	branch_group_label = frappe.db.get_single_value(
+		"Inter-Company Transfer Settings", "branch_group_name"
+	) or "Branch / Divisions"
+
+	# Step 3 — Find the Branch / Divisions group account in `company`'s COA
+	branch_group = frappe.db.get_value(
+		"Account",
+		{
+			"account_name": branch_group_label,
+			"company": company,
+			"is_group": 1,
+		},
+		"name",
+	)
+
+	if not branch_group:
+		frappe.throw(_(
+			"Could not find <b>{0}</b> group account in <b>{1}</b>'s "
+			"Chart of Accounts.<br><br>"
+			"Please ensure a group account named '{0}' exists under "
+			"Current Assets in {1}'s COA, or update the group name in "
+			"<b>Inter-Company Transfer Settings</b>."
+		).format(branch_group_label, company))
+
+	# Step 4 — Find the account scoped to `company` under that group, matching account_label
+	match = frappe.db.get_value(
+		"Account",
+		{
+			"account_name": account_label,
+			"parent_account": branch_group,
+			"company": company,
+			"is_group": 0,
+			"disabled": 0,
+		},
+		"name",
+	)
+	if match:
+		return match
+
+	frappe.throw(_(
+		"Could not find a Branch & Division account named <b>{0}</b> "
+		"under <b>{1}</b> in <b>{2}</b>'s Chart of Accounts.<br><br>"
+		"Please ensure this account exists, or update the mapping "
+		"in <b>Inter-Company Transfer Settings</b>."
+	).format(account_label, branch_group_label, company))

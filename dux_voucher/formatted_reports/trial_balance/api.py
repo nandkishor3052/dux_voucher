@@ -38,6 +38,14 @@ def export_formatted_tb(filters):
         ``{"file_url": <str>, "file_name": <str>}`` — the client opens
         ``file_url`` to trigger the browser download.
     """
+    # The check the standard report itself runs before execute(): its own
+    # roles (or a "Role Permission for Page and Report" override), report
+    # permission on its GL Entry, and not disabled. This endpoint is
+    # reachable by URL; without it any signed-in user could export any
+    # company's trial balance.
+    from frappe.desk.query_report import get_report_doc
+    get_report_doc("Trial Balance")
+
     if isinstance(filters, str):
         filters = json.loads(filters)
     elif filters is None:
