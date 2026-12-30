@@ -1789,3 +1789,86 @@ def search_students(company, kind, search_txt=""):
 						label=r.student_name or r.name,
 						meta="  ·  ".join(meta_bits)))
 	return out
+
+
+# ── Student Ledger "All Students" — enabled on one site only ──────────
+_ALL_STUDENTS_SITE = "raisonigroup.duxdigitech.in"
+
+
+@frappe.whitelist()
+def get_all_students_ledger(company, kind, from_date, to_date):
+	"""Opening / Dr / Cr / Closing for every student of one company, from
+	the same sources get_student_ledger reads for a single student."""
+	if frappe.local.site != _ALL_STUDENTS_SITE:
+		frappe.throw(_("All Students view is not enabled on this site."))
+	if not all([company, kind, from_date, to_date]):
+		frappe.throw(_("Company, Student Type, From Date and To Date are all required"))
+	_require_student_access(company)
+
+	kind = (kind or "").strip().lower()
+	if kind not in ("ex", "new"):
+		frappe.throw(_("Invalid student type: {0}").format(kind))
+
+	from_date = getdate(from_date)
+	to_date   = getdate(to_date)
+	if from_date > to_date:
+		frappe.throw(_("From Date cannot be after To Date"))
+
+	if kind == "ex":
+		doctype = "Ex Student"
+		source = """
+			SELECT ex_student AS student, posting_date, debit, credit
+			FROM `tabEx Student Ledger Entry`
+			WHERE company=%(co)s AND is_cancelled=0"""
+	else:
+		doctype = "Student"
+		from dux_voucher.dux_voucher.api.student_ledger import is_migrated
+		# The setting is missing on a site not yet migrated to it.
+		if frappe.get_meta("Student Fee Settings").has_field("student_ledger_migrated") and is_migrated():
+			source = """
+				SELECT gle.party AS student, gle.posting_date, gle.debit, gle.credit
+				FROM `tabGL Entry` gle
+				LEFT JOIN `tabJournal Entry` je
+				       ON je.name=gle.voucher_no AND gle.voucher_type='Journal Entry'
+				WHERE gle.company=%(co)s AND gle.party_type='Student'
+				  AND gle.is_cancelled=0 AND COALESCE(je.docstatus, 1) != 2"""
+		else:
+			source = """
+				SELECT student, posting_date, 0 AS debit, total_amount AS credit
+				FROM `tabStudent Fee Receipt`
+				WHERE company=%(co)s AND docstatus=1
+				UNION ALL
+				SELECT student, posting_date, total_amount AS debit, 0 AS credit
+				FROM `tabStudent Fee Refund`
+				WHERE company=%(co)s AND docstatus=1"""
+
+	params = dict(co=company, f=from_date, t=to_date)
+	totals = {r.student: r for r in frappe.db.sql(f"""
+		SELECT x.student,
+		       SUM(CASE WHEN x.posting_date < %(f)s THEN x.debit - x.credit ELSE 0 END) AS opening,
+		       SUM(CASE WHEN x.posting_date BETWEEN %(f)s AND %(t)s THEN x.debit ELSE 0 END) AS debit,
+		       SUM(CASE WHEN x.posting_date BETWEEN %(f)s AND %(t)s THEN x.credit ELSE 0 END) AS credit
+		FROM ({source}) x
+		GROUP BY x.student
+	""", params, as_dict=True)}
+
+	rows = []
+	for s in frappe.db.sql(f"""
+		SELECT name, student_name, father_name, course
+		FROM `tab{doctype}`
+		WHERE company=%(co)s AND COALESCE(is_disabled, 0)=0
+		ORDER BY student_name
+	""", params, as_dict=True):
+		t = totals.get(s.name) or {}
+		opening = flt(t.get("opening"))
+		debit   = flt(t.get("debit"))
+		credit  = flt(t.get("credit"))
+		rows.append(dict(
+			student=s.name, student_name=s.student_name or s.name,
+			father_name=s.father_name or "", course=s.course or "",
+			opening=opening, debit=debit, credit=credit,
+			closing=opening + debit - credit,
+		))
+	return dict(company=company, rows=rows,
+				from_date=formatdate(from_date, "dd-MMM-yyyy"),
+				to_date=formatdate(to_date, "dd-MMM-yyyy"))

@@ -351,7 +351,7 @@ class DuxStudentLedger {
 	_enableStudentPicker(){
 		var inp=_gel("sl-stu-inp");
 		inp.disabled=false;
-		inp.placeholder="Type to search students…";
+		inp.placeholder=window.location.hostname==="raisonigroup.duxdigitech.in"?"All students (type to filter)":"Type to search students…";
 	}
 
 	_clearStudent(){
@@ -368,6 +368,7 @@ class DuxStudentLedger {
 			args:{company:company, kind:this._kind, search_txt:txt},
 			callback:function(r){
 				var results=r.message||[], drop=_gel("sl-stu-drop");
+				if(!txt && window.location.hostname==="raisonigroup.duxdigitech.in") results=[{value:"__all__",label:"All Students",meta:"Is company ke saare students"}].concat(results);
 				if(!results.length){ drop.innerHTML='<div class="sl-drop-empty">No students found</div>'; drop.style.display="block"; return; }
 				var kindLabel=self._kind==="ex"?"Ex Students":"New Students";
 				var html='<div class="sl-drop-section">'+kindLabel+'</div>'+results.map(function(i){
@@ -407,10 +408,24 @@ class DuxStudentLedger {
 		var company=_gel("sl-co-sel").value,
 		    from_date=_gel("sl-from").value,
 		    to_date=_gel("sl-to").value;
-		var student=this._student?this._student.value:"";
+		var student=this._student?this._student.value:(window.location.hostname==="raisonigroup.duxdigitech.in"?"__all__":"");
 		if(!company){ frappe.msgprint({message:"Please select a Company.",indicator:"orange"}); return; }
 		if(!student){ frappe.msgprint({message:"Please select a Student.",indicator:"orange"}); return; }
 		if(!from_date||!to_date){ frappe.msgprint({message:"Please set both dates.",indicator:"orange"}); return; }
+		if(student==="__all__"){
+			var me=this;
+			_gel("sl-area").innerHTML='<div class="sl-placeholder">Loading…</div>';
+			_gel("sl-print-split").style.display="none";
+			_gel("sl-excel-btn").style.display="none";
+			this._lastData=null;
+			frappe.call({
+				method:"dux_voucher.dux_voucher.api.reports_api.get_all_students_ledger",
+				args:{company:company, kind:this._kind, from_date:from_date, to_date:to_date},
+				callback:function(r){ if(r.message) me._renderAll(r.message); },
+				error:function(){ _gel("sl-area").innerHTML='<div class="sl-placeholder" style="color:#dc2626">Could not load the list. Please try again.</div>'; },
+			});
+			return;
+		}
 		_gel("sl-area").innerHTML='<div class="sl-placeholder">Loading…</div>';
 		_gel("sl-print-split").style.display="none";
 		_gel("sl-excel-btn").style.display="none";
@@ -424,6 +439,39 @@ class DuxStudentLedger {
 				else{ _gel("sl-area").innerHTML='<div class="sl-placeholder">No data found for this student and period.</div>'; }
 			},
 			error:function(){ _gel("sl-area").innerHTML='<div class="sl-placeholder" style="color:#dc2626">Could not load the statement. Please try again.</div>'; },
+		});
+	}
+
+	_renderAll(d){
+		var self=this;
+		var sum={opening:0,debit:0,credit:0,closing:0};
+		var bal=function(v){ return _bal(Math.abs(v), v>=0?"Dr":"Cr"); };
+		var rows=d.rows.map(function(r){
+			Object.keys(sum).forEach(function(k){ sum[k]+=r[k]; });
+			return `<tr class="sl-tr-e"><td class="sl-c-part"><a href="#" class="sl-vno sl-all-stu" data-v="${_esc(r.student)}" data-l="${_esc(r.student_name)}">${_esc(r.student_name)}</a></td><td>${_esc(r.father_name)}</td><td>${_esc(r.course)}</td><td class="sl-c-bal">${bal(r.opening)}</td><td class="sl-c-amt"><span class="sl-dr">${_fmt(r.debit)}</span></td><td class="sl-c-amt"><span class="sl-cr">${_fmt(r.credit)}</span></td><td class="sl-c-bal">${bal(r.closing)}</td></tr>`;
+		}).join("");
+		if(!d.rows.length) rows='<tr><td colspan="7" class="sl-placeholder" style="padding:32px">No students found for this company.</td></tr>';
+		else rows+=`<tr class="sl-tr-tot"><td colspan="3" class="sl-tot-label">Total</td><td class="sl-c-bal">${bal(sum.opening)}</td><td class="sl-c-amt"><span class="sl-dr">${_fmt(sum.debit)}</span></td><td class="sl-c-amt"><span class="sl-cr">${_fmt(sum.credit)}</span></td><td class="sl-c-bal">${bal(sum.closing)}</td></tr>`;
+		_gel("sl-area").innerHTML=`
+<div class="sl-report-card">
+  <div class="sl-rpt-hdr">
+    <div class="sl-rpt-co">${_esc(d.company)}</div>
+    <div class="sl-rpt-ledger-row"><strong>All Students</strong><span class="sl-kind-badge">${this._kind==="ex"?"Ex Student":"New Student"}</span></div>
+    <div class="sl-rpt-period"><span>${_esc(d.from_date)}</span><span>${_esc(d.to_date)}</span><span>${d.rows.length} student${d.rows.length!==1?"s":""}</span></div>
+  </div>
+  <div class="sl-tbl-wrap">
+    <table class="sl-tbl">
+      <thead><tr><th>Student</th><th>Father Name</th><th>Course</th><th class="r">Opening</th><th class="r">Debit</th><th class="r">Credit</th><th class="r">Closing</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  </div>
+</div>`;
+		_gel("sl-area").querySelectorAll(".sl-all-stu").forEach(function(el){
+			el.addEventListener("click", function(ev){
+				ev.preventDefault();
+				self._selectStudent({value:el.dataset.v, label:el.dataset.l, meta:""});
+				self.fetchReport();
+			});
 		});
 	}
 
